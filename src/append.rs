@@ -13,6 +13,26 @@ enum AppendMode {
     Reconcile,
 }
 
+// Enforce the uncompressed limit while serializing, including a final newline.
+struct Batch {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for Batch {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() >= self.limit - self.bytes.len() {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Client {
     /// Send a single NDJSON batch and check the exact accepted row count.
     pub async fn append<T: Serialize>(
@@ -55,17 +75,27 @@ impl Client {
         let bounded = self.bounded();
         bounded
             .before_deadline(Box::pin(async {
-                let mut payload = Vec::new();
+                let limit = self.shared.options.max_upload_bytes;
+                let mut payload = Batch {
+                    bytes: Vec::new(),
+                    limit,
+                };
                 for (index, row) in rows.iter().enumerate() {
                     if index % 64 == 0 {
                         tokio::task::yield_now().await;
                         bounded.check_deadline()?;
                     }
-                    serde_json::to_writer(&mut payload, row).map_err(Error::Decode)?;
-                    payload.push(b'\n');
+                    serde_json::to_writer(&mut payload, row).map_err(|e| {
+                        if e.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) {
+                            Error::UploadTooLarge { limit_bytes: limit }
+                        } else {
+                            Error::Encode(e)
+                        }
+                    })?;
+                    payload.bytes.push(b'\n');
                 }
                 bounded
-                    .post_encoded_inner(url, payload.into(), rows.len(), mode)
+                    .post_encoded_inner(url, payload.bytes.into(), rows.len(), mode)
                     .await
             }))
             .await
@@ -97,6 +127,10 @@ impl Client {
         row_count: usize,
         mode: AppendMode,
     ) -> Result<AppendReceipt, Error> {
+        let limit_bytes = self.shared.options.max_upload_bytes;
+        if payload.len() > limit_bytes {
+            return Err(Error::UploadTooLarge { limit_bytes });
+        }
         url.query_pairs_mut().append_pair("wait", "true");
         let compressed = payload.len() >= 64 * 1024;
         if compressed {
@@ -113,17 +147,12 @@ impl Client {
             .into();
         }
         let preserve = matches!(mode, AppendMode::Reconcile);
-        let retries = if matches!(mode, AppendMode::Retry) {
-            &RETRY_DELAYS[..]
-        } else {
-            &[]
-        };
-        for retry_delay in retries.iter().copied().map(Some).chain([None]) {
+        for (attempt, retry_delay) in self.attempts(matches!(mode, AppendMode::Retry)) {
             self.check_deadline()?;
             let request = self
-                .client
+                .shared
+                .http
                 .post(url.clone())
-                .bearer_auth(&self.token)
                 .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
                 .body(payload.clone());
             let request = if compressed {
@@ -131,7 +160,7 @@ impl Client {
             } else {
                 request
             };
-            let response = request.send().await;
+            let response = self.send(request, payload.len(), attempt).await;
             match response {
                 Ok(response) if response.status().is_success() => {
                     if response.status() != reqwest::StatusCode::OK {
@@ -139,7 +168,7 @@ impl Client {
                             "append requires HTTP 200 acknowledgement with wait=true",
                         ));
                     }
-                    let bytes = response_bytes(response, MAX_ERROR_BYTES).await?;
+                    let bytes = self.response_bytes(response, MAX_ERROR_BYTES).await?;
                     let receipt: AppendReceipt =
                         serde_json::from_slice(&bytes).map_err(Error::Decode)?;
                     if preserve && receipt.quarantined_rows != 0 {
@@ -166,7 +195,7 @@ impl Client {
                     let status = response.status();
                     let retry_after_seconds = provider_retry_seconds(response.headers())
                         .unwrap_or(RATE_LIMIT_BACKOFF.as_secs());
-                    let error = http_error(response, preserve).await;
+                    let error = self.http_error(response, preserve).await;
                     if preserve && is_retryable(status) {
                         let Error::Http { message, .. } = error else {
                             unreachable!()

@@ -270,3 +270,147 @@ async fn invalid_destinations_and_expired_mutations_never_send() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn shared_queries_only_join_overlapping_calls_including_failures() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::with_options(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "fixture".into(),
+        ClientOptions {
+            concurrent_reads: 1,
+            retry_delays: vec![],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        for status in ["503 Unavailable", "200 OK", "200 OK"] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_request(&mut stream).await;
+            assert!(req.ends_with(b"key=a%2Bb"));
+            let body = r#"{"data":[7],"rows":1}"#;
+            stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        }
+    });
+    let query = client
+        .shared_query::<u32>("page_views", &[("key", "a+b")])
+        .unwrap();
+    let (one, two) = tokio::join!(query.run(), query.run());
+    let error = one.unwrap_err();
+    assert!(matches!(
+        *error,
+        Error::Http {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            ..
+        }
+    ));
+    assert!(Arc::ptr_eq(&error, &two.unwrap_err()));
+    let (one, two) = tokio::join!(query.run(), query.run());
+    let page = one.unwrap();
+    assert!(Arc::ptr_eq(&page, &two.unwrap()));
+    assert_eq!(page.data, vec![7]);
+    // Cancel the initializer while waiting for capacity. The other reader
+    // must be able to take over without waiting for another request.
+    let slot = client.shared.interactive.acquire().await.unwrap();
+    let mut first = Box::pin(query.run());
+    let mut other = Box::pin(query.run());
+    tokio::select! {
+        biased;
+        _ = &mut first => panic!("first read bypassed the occupied slot"),
+        _ = &mut other => panic!("second read bypassed the occupied slot"),
+        _ = std::future::ready(()) => {}
+    }
+    drop(first);
+    drop(slot);
+    let next = tokio::time::timeout(Duration::from_secs(1), other)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!Arc::ptr_eq(&page, &next));
+    server.await.unwrap();
+    let stats = client.stats();
+    assert_eq!(stats.attempts, 3);
+    assert_eq!(stats.retries, 0);
+    assert_eq!(stats.upload_bytes, 3 * 9);
+    assert_eq!(stats.response_bytes, 3 * 21);
+}
+
+#[tokio::test]
+async fn invalid_and_oversized_batches_never_reach_the_network() {
+    let client = Client::with_options(
+        "http://127.0.0.1:1",
+        "fixture".into(),
+        ClientOptions {
+            max_upload_bytes: 3,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        client.append("events", &[1, 2]).await,
+        Err(Error::UploadTooLarge { limit_bytes: 3 })
+    ));
+    assert!(matches!(
+        client
+            .post_encoded(
+                client.endpoint("events").unwrap(),
+                bytes::Bytes::from_static(b"123\n"),
+                1
+            )
+            .await,
+        Err(Error::UploadTooLarge { .. })
+    ));
+    let invalid = std::collections::BTreeMap::from([((1, 2), 1)]);
+    assert!(matches!(
+        client.append("events", &[invalid]).await,
+        Err(Error::Encode(_))
+    ));
+    assert_eq!(client.stats(), ClientStats::default());
+}
+
+#[tokio::test]
+async fn options_bound_admission_and_count_retries_across_clones() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let options = ClientOptions {
+        concurrent_reads: 1,
+        retry_delays: vec![Duration::ZERO],
+        ..Default::default()
+    };
+    let client = Client::with_options(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "fixture".into(),
+        options,
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        for status in ["503 Unavailable", "200 OK"] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let url = client.endpoint("events").unwrap();
+    let slot = client.shared.interactive.acquire().await.unwrap();
+    let short = client.clone().with_deadline(Some(
+        tokio::time::Instant::now() + Duration::from_millis(10),
+    ));
+    assert!(matches!(
+        short.get_json::<Value>(url.clone()).await,
+        Err(Error::DeadlineExceeded)
+    ));
+    assert_eq!(client.stats().attempts, 0);
+    drop(slot);
+    client.clone().get_json::<Value>(url).await.unwrap();
+    server.await.unwrap();
+    assert_eq!(client.stats().attempts, 2);
+    assert_eq!(client.stats().retries, 1);
+}

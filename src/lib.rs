@@ -1,10 +1,16 @@
 #![doc = include_str!("../README.md")]
 
 use chrono::{DateTime, Utc};
-use reqwest::StatusCode;
+use reqwest::{
+    StatusCode,
+    header::{AUTHORIZATION, HeaderValue},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 use tokio::time::sleep;
@@ -14,18 +20,63 @@ mod append;
 mod read;
 
 pub use append::AppendReceipt;
-pub use read::QueryResponse;
+pub use read::{QueryResponse, SharedQuery};
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(300)];
 const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(1);
 const BLOCKING_READ_DECODE_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 1024 * 1024;
 
+/// Settings shared across clones. Start with `ClientOptions::default()`.
+#[derive(Clone, Debug)]
+pub struct ClientOptions {
+    /// Total time allowed for an operation, including admission and retries.
+    pub request_timeout: Duration,
+    /// Regular read slots, excluding the optional reserved pipe.
+    pub concurrent_reads: usize,
+    /// One delay per retry. Single-attempt writes ignore this setting.
+    pub retry_delays: Vec<Duration>,
+    /// Uncompressed NDJSON bytes per batch, including trailing newlines.
+    pub max_upload_bytes: usize,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            request_timeout: Duration::from_secs(20),
+            concurrent_reads: 2,
+            retry_delays: vec![Duration::from_millis(100), Duration::from_millis(300)],
+            max_upload_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// Cumulative HTTP attempts and body bytes across clones. Uploads count
+/// submitted bytes after compression, responses count bytes read after decoding.
+/// Neither includes headers or transport overhead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClientStats {
+    pub attempts: u64,
+    pub retries: u64,
+    pub response_bytes: u64,
+    pub upload_bytes: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    attempts: AtomicU64,
+    retries: AtomicU64,
+    response_bytes: AtomicU64,
+    upload_bytes: AtomicU64,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Tinybird upload exceeds its {limit_bytes}-byte bound")]
+    UploadTooLarge { limit_bytes: usize },
+    #[error("Tinybird row could not be serialized")]
+    Encode(#[source] serde_json::Error),
     #[error("Tinybird response exceeds its {limit_bytes}-byte bound")]
     ResponseTooLarge { limit_bytes: usize },
     #[error("Tinybird deadline exceeded; reconcile any pending write before retrying")]
@@ -86,16 +137,17 @@ impl Error {
 /// Reusable client for a single Tinybird origin and credential.
 #[derive(Clone)]
 pub struct Client {
-    client: reqwest::Client,
-    base_url: Arc<Url>,
-    token: Arc<str>,
     reserved_pipe: Option<Arc<str>>,
-    pressure: Arc<ReadPressure>,
-    request_timeout: Duration,
+    shared: Arc<Shared>,
     finish_until: Option<tokio::time::Instant>,
 }
 
-struct ReadPressure {
+struct Shared {
+    http: reqwest::Client,
+    base_url: Url,
+    authorization: HeaderValue,
+    options: ClientOptions,
+    stats: Counters,
     interactive: Arc<tokio::sync::Semaphore>,
     control: Arc<tokio::sync::Semaphore>,
     cooldowns: Mutex<std::collections::HashMap<String, Instant>>,
@@ -112,7 +164,7 @@ fn encode_form(params: &[(&str, &str)]) -> bytes::Bytes {
 impl Client {
     /// Connect to a regional API origin with a 20-second operation timeout.
     pub fn new(base_url: &str, token: String) -> Result<Self, Error> {
-        Self::new_with_request_timeout(base_url, token, REQUEST_TIMEOUT)
+        Self::with_options(base_url, token, ClientOptions::default())
     }
 
     /// Choose a total timeout including read admission, retries and response bodies.
@@ -121,11 +173,38 @@ impl Client {
         token: String,
         request_timeout: Duration,
     ) -> Result<Self, Error> {
+        Self::with_options(
+            base_url,
+            token,
+            ClientOptions {
+                request_timeout,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Create a client with explicit time, retry and resource limits.
+    pub fn with_options(
+        base_url: &str,
+        token: String,
+        options: ClientOptions,
+    ) -> Result<Self, Error> {
+        let request_timeout = options.request_timeout;
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&options.concurrent_reads)
+            || options.max_upload_bytes == 0
+        {
+            return Err(Error::InvalidConfig(
+                "invalid read concurrency or upload limit",
+            ));
+        }
         if token.trim().is_empty() {
             return Err(Error::InvalidConfig("token cannot be empty"));
         }
-        if request_timeout.is_zero() {
-            return Err(Error::InvalidConfig("request timeout cannot be zero"));
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| Error::InvalidConfig("invalid token characters"))?;
+        authorization.set_sensitive(true);
+        if request_timeout.is_zero() || Instant::now().checked_add(request_timeout).is_none() {
+            return Err(Error::InvalidConfig("invalid request timeout"));
         }
         let mut base_url =
             Url::parse(base_url).map_err(|_| Error::InvalidConfig("API URL must be absolute"))?;
@@ -147,27 +226,27 @@ impl Client {
         if !base_url.path().ends_with('/') {
             base_url.set_path(&format!("{}/", base_url.path()));
         }
-        #[expect(deprecated, reason = "Use ring when the process has no TLS provider")]
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(request_timeout)
             .http2_adaptive_window(true)
             .build()
             .map_err(Error::Request)?;
         Ok(Self {
-            client,
-            base_url: Arc::new(base_url),
-            token: token.into(),
             reserved_pipe: None,
-            pressure: Arc::new(ReadPressure {
-                interactive: Arc::new(tokio::sync::Semaphore::new(2)),
+            shared: Arc::new(Shared {
+                http: client,
+                base_url,
+                authorization,
+                interactive: Arc::new(tokio::sync::Semaphore::new(options.concurrent_reads)),
+                options,
+                stats: Counters::default(),
                 control: Arc::new(tokio::sync::Semaphore::new(1)),
                 cooldowns: Mutex::new(std::collections::HashMap::new()),
                 cooldown_changed: tokio::sync::Notify::new(),
             }),
-            request_timeout,
             finish_until: None,
         })
     }
@@ -180,7 +259,50 @@ impl Client {
 
     /// Configured operation timeout.
     pub fn request_timeout(&self) -> Duration {
-        self.request_timeout
+        self.shared.options.request_timeout
+    }
+
+    /// Snapshot the counters without resetting them.
+    pub fn stats(&self) -> ClientStats {
+        let stats = &self.shared.stats;
+        ClientStats {
+            attempts: stats.attempts.load(Relaxed),
+            retries: stats.retries.load(Relaxed),
+            upload_bytes: stats.upload_bytes.load(Relaxed),
+            response_bytes: stats.response_bytes.load(Relaxed),
+        }
+    }
+
+    fn attempts(&self, retry: bool) -> impl Iterator<Item = (usize, Option<Duration>)> {
+        let delays = &self.shared.options.retry_delays;
+        let retries = if retry { delays.len() } else { 0 };
+        (0..=retries).map(move |i| (i, if i < retries { Some(delays[i]) } else { None }))
+    }
+
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+        bytes: usize,
+        attempt: usize,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let stats = &self.shared.stats;
+        stats.attempts.fetch_add(1, Relaxed);
+        stats.upload_bytes.fetch_add(bytes as u64, Relaxed);
+        if attempt > 0 {
+            stats.retries.fetch_add(1, Relaxed);
+        }
+        let response = request
+            .header(AUTHORIZATION, self.shared.authorization.clone())
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url);
+        tracing::debug!(
+            attempt = attempt + 1,
+            upload_bytes = bytes,
+            status = response.as_ref().ok().map(|r| r.status().as_u16()),
+            "Tinybird HTTP attempt"
+        );
+        response
     }
 
     /// Sleep within the same absolute deadline as subsequent requests.
@@ -193,7 +315,7 @@ impl Client {
     }
 
     fn check_origin(&self, url: &Url) -> Result<(), Error> {
-        if url.origin() != self.base_url.origin()
+        if url.origin() != self.shared.base_url.origin()
             || !url.username().is_empty()
             || url.password().is_some()
         {
@@ -204,7 +326,8 @@ impl Client {
 
     /// Resolve a relative API path for a lower-level request.
     pub fn endpoint(&self, path: &str) -> Result<Url, Error> {
-        self.base_url
+        self.shared
+            .base_url
             .join(path)
             .map_err(|_| Error::InvalidConfig("API URL cannot resolve endpoint path"))
     }
@@ -216,31 +339,31 @@ impl Client {
         parameters: &[(&str, &str)],
     ) -> Result<T, Error> {
         self.check_origin(&url)?;
-        self.before_deadline(async {
-            let body = encode_form(parameters);
-            let response = self
-                .client
-                .post(url)
-                .bearer_auth(&self.token)
-                .header(
-                    reqwest::header::CONTENT_TYPE,
-                    "application/x-www-form-urlencoded",
-                )
-                .body(body)
-                .send()
-                .await
-                .map_err(Error::Request)?;
-            let status = response.status();
-            let bytes = response_bytes(response, MAX_ERROR_BYTES).await?;
-            if !status.is_success() {
-                return Err(Error::Http {
-                    status,
-                    message: String::from_utf8_lossy(&bytes).into_owned(),
-                });
-            }
-            serde_json::from_slice(&bytes).map_err(Error::Decode)
-        })
-        .await
+        self.bounded()
+            .before_deadline(async {
+                let body = encode_form(parameters);
+                let len = body.len();
+                let request = self
+                    .shared
+                    .http
+                    .post(url)
+                    .header(
+                        reqwest::header::CONTENT_TYPE,
+                        "application/x-www-form-urlencoded",
+                    )
+                    .body(body);
+                let response = self.send(request, len, 0).await.map_err(Error::Request)?;
+                let status = response.status();
+                let bytes = self.response_bytes(response, MAX_ERROR_BYTES).await?;
+                if !status.is_success() {
+                    return Err(Error::Http {
+                        status,
+                        message: String::from_utf8_lossy(&bytes).into_owned(),
+                    });
+                }
+                serde_json::from_slice(&bytes).map_err(Error::Decode)
+            })
+            .await
     }
 
     // Only HTTP and retry futures belong here: never cancel filesystem writes
@@ -274,7 +397,7 @@ impl Client {
 
     fn bounded(&self) -> Self {
         self.clone()
-            .with_deadline(Some(tokio::time::Instant::now() + self.request_timeout))
+            .with_deadline(Some(tokio::time::Instant::now() + self.request_timeout()))
     }
 
     fn check_deadline(&self) -> Result<(), Error> {
@@ -321,52 +444,58 @@ fn is_workspace_cpu_limit(message: &str) -> bool {
     message.contains("cpu") && (message.contains("workspace") || message.contains("budget"))
 }
 
-async fn response_bytes(
-    mut response: reqwest::Response,
-    limit_bytes: usize,
-) -> Result<bytes::Bytes, Error> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit_bytes as u64)
-    {
-        return Err(Error::ResponseTooLarge { limit_bytes });
-    }
-    // Keep a single HTTP chunk as-is. Allocate only when fragments need joining.
-    let Some(first) = response.chunk().await.map_err(Error::Request)? else {
-        return Ok(bytes::Bytes::new());
-    };
-    if first.len() > limit_bytes {
-        return Err(Error::ResponseTooLarge { limit_bytes });
-    }
-    let Some(mut chunk) = response.chunk().await.map_err(Error::Request)? else {
-        return Ok(first);
-    };
-    let mut body = bytes::BytesMut::from(first);
-    loop {
-        if chunk.len() > limit_bytes - body.len() {
+impl Client {
+    async fn response_bytes(
+        &self,
+        mut response: reqwest::Response,
+        limit_bytes: usize,
+    ) -> Result<bytes::Bytes, Error> {
+        if response
+            .content_length()
+            .is_some_and(|length| length > limit_bytes as u64)
+        {
             return Err(Error::ResponseTooLarge { limit_bytes });
         }
-        body.extend_from_slice(&chunk);
-        let Some(next) = response.chunk().await.map_err(Error::Request)? else {
-            return Ok(body.freeze());
-        };
-        chunk = next;
+        // Keep one chunk as-is, allocating only if fragments need joining.
+        let mut first = bytes::Bytes::new();
+        let mut body = None;
+        let mut remaining = limit_bytes;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| Error::Request(e.without_url()))?
+        {
+            self.shared
+                .stats
+                .response_bytes
+                .fetch_add(chunk.len() as u64, Relaxed);
+            remaining = remaining
+                .checked_sub(chunk.len())
+                .ok_or(Error::ResponseTooLarge { limit_bytes })?;
+            if body.is_none() && first.is_empty() {
+                first = chunk;
+            } else {
+                body.get_or_insert_with(|| bytes::BytesMut::from(std::mem::take(&mut first)))
+                    .extend_from_slice(&chunk);
+            }
+        }
+        Ok(body.map(bytes::BytesMut::freeze).unwrap_or(first))
     }
-}
 
-async fn http_error(response: reqwest::Response, preserve_reason: bool) -> Error {
-    let status = response.status();
-    let message = match response_bytes(response, MAX_ERROR_BYTES).await {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(error) => format!("response body unavailable: {error}"),
-    };
-    Error::Http {
-        status,
-        message: if preserve_reason {
-            message
-        } else {
-            truncate_error(&message)
-        },
+    async fn http_error(&self, response: reqwest::Response, preserve_reason: bool) -> Error {
+        let status = response.status();
+        let message = match self.response_bytes(response, MAX_ERROR_BYTES).await {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(error) => format!("response body unavailable: {error}"),
+        };
+        Error::Http {
+            status,
+            message: if preserve_reason {
+                message
+            } else {
+                truncate_error(&message)
+            },
+        }
     }
 }
 

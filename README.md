@@ -4,7 +4,7 @@
 
 ## Installation
 
-Add the client and the dependencies used in these examples to `Cargo.toml`. Requires Rust 1.100 or newer.
+Use Rust 1.100 or newer. The tagged release supports the read and append examples below.
 
 ```toml
 [dependencies]
@@ -38,7 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Each query returns one page. Pass the pipe's pagination parameters to fetch more. Reads share two slots and have a 64 MiB limit per decompressed response. The default 20-second timeout covers queueing, retries and response processing. After a 429, check `Error::retry_after_seconds()` before scheduling another read.
+Each query returns one page. Pass the pipe's pagination parameters to fetch more. By default, two reads can run at once. Each read has a 20-second deadline and a 64 MiB decompressed response limit. After a 429, check `Error::retry_after_seconds()` before scheduling another read.
 
 ## Append events
 
@@ -56,10 +56,32 @@ async fn record_view(writer: &Client) -> Result<(), Error> {
 
 `append` sends one batch and waits for acknowledgement. If the connection fails or the deadline expires, the server may already have accepted rows. Check the destination before resubmitting.
 
+## Options in this checkout
+
+For the latest changes, use `tinybird-rs = { path = "../tinybird-rs" }` in a neighboring project. These options are newer than v0.1.0.
+
+```no_run
+use tinybird_rs::{Client, ClientOptions};
+
+async fn views(origin: &str, token: String) -> Result<(), Box<dyn std::error::Error>> {
+    let client = Client::with_options(origin, token, ClientOptions {
+        concurrent_reads: 4,
+        retry_delays: vec![],
+        ..Default::default()
+    })?;
+    let query = client.shared_query::<serde_json::Value>("page_views", &[])?;
+    let (a, b) = tokio::join!(query.run(), query.run());
+    println!("{} {} {:?}", a?.rows, b?.rows, client.stats());
+    Ok(())
+}
+```
+
+Overlapping calls on the same query share one result. Later calls fetch fresh data. An empty retry schedule disables retries. The default upload limit is 64 MiB of NDJSON before compression, including newlines.
+
 ## Development
 
 Run `cargo test --locked` to test the client and compile the examples. Tests use local HTTP fixtures and require no Tinybird account.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/onelabresearch/tinybird-rs/blob/main/LICENSE)

@@ -46,8 +46,9 @@ async fn response_limit_checks_declared_and_streamed_bytes() {
                 .await
                 .unwrap();
         });
-        let response = reqwest::Client::new().get(url).send().await.unwrap();
-        let result = response_bytes(response, 8).await;
+        let client = Client::new(&url, "fixture".into()).unwrap();
+        let response = client.shared.http.get(url).send().await.unwrap();
+        let result = client.response_bytes(response, 8).await;
         if accepted {
             assert_eq!(result.unwrap().as_ref(), b"12345678");
         } else {
@@ -139,11 +140,11 @@ async fn bulk_read_decodes_off_the_async_worker_and_holds_its_slot_until_done() 
             decoding = decoding => decoding.unwrap(),
         }
     }
-    assert_eq!(boundary.pressure.interactive.available_permits(), 1);
+    assert_eq!(boundary.shared.interactive.available_permits(), 1);
     release.send(()).unwrap();
     let _permits = tokio::time::timeout(
         Duration::from_secs(1),
-        boundary.pressure.interactive.acquire_many(2),
+        boundary.shared.interactive.acquire_many(2),
     )
     .await
     .unwrap()
@@ -299,8 +300,8 @@ async fn quota_headers_wake_the_endpoint_queue_before_the_body_widens_the_gate()
     )
     .unwrap()
     .with_reserved_pipe("health_check");
-    let _busy = boundary.pressure.interactive.acquire().await.unwrap();
-    let _control = boundary.pressure.control.acquire().await.unwrap();
+    let _busy = boundary.shared.interactive.acquire().await.unwrap();
+    let _control = boundary.shared.control.acquire().await.unwrap();
     let (accepted, request_seen) = tokio::sync::oneshot::channel();
     let (headers, send_headers) = tokio::sync::oneshot::channel();
     let (body, send_body) = tokio::sync::oneshot::channel();
@@ -445,7 +446,7 @@ async fn retries_release_capacity_and_recheck_cooldowns_before_sending() {
     observed.recv().await.unwrap();
     observed.recv().await.unwrap();
     tokio::time::timeout(Duration::from_millis(300), async {
-        while boundary.pressure.interactive.available_permits() != 2 {
+        while boundary.shared.interactive.available_permits() != 2 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
@@ -557,6 +558,7 @@ async fn bulk_append_gzip_preserves_exact_rows_and_acknowledgements() {
     });
     let boundary = Client::new(&format!("http://{address}"), "fixture".to_owned()).unwrap();
     let receipt = boundary.append("fixture", &rows).await.unwrap();
+    assert!(boundary.stats().upload_bytes < 2_000);
     assert_eq!(receipt.successful_rows, 1);
     assert_eq!(receipt.quarantined_rows, 0);
     server.join().unwrap();

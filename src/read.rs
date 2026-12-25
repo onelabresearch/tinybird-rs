@@ -1,10 +1,59 @@
 use super::*;
+use std::sync::Weak;
+use tokio::sync::OnceCell;
 
 /// A single JSON result page. The caller owns pagination.
 #[derive(Debug, Deserialize)]
 pub struct QueryResponse<T> {
     pub data: Vec<T>,
     pub rows: usize,
+}
+
+type SharedResult<T> = Result<Arc<QueryResponse<T>>, Arc<Error>>;
+
+/// A fixed pipe and parameters. Only concurrent calls share results.
+pub struct SharedQuery<T> {
+    client: Client,
+    url: Url,
+    form: bytes::Bytes,
+    pending: Mutex<Weak<OnceCell<SharedResult<T>>>>,
+}
+
+impl<T: DeserializeOwned + Send + Sync + 'static> SharedQuery<T> {
+    /// Join an active read or start a fresh one. No result is cached.
+    pub async fn run(&self) -> SharedResult<T> {
+        let client = self.client.bounded();
+        let cell = {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match pending.upgrade().filter(|cell| !cell.initialized()) {
+                Some(cell) => cell,
+                None => {
+                    let cell = Arc::new(OnceCell::new());
+                    *pending = Arc::downgrade(&cell);
+                    cell
+                }
+            }
+        };
+        // A dropped leader leaves the cell uninitialized. Another caller can
+        // take over, still subject to its original deadline.
+        client
+            .before_deadline(async {
+                let result = cell
+                    .get_or_init(|| async {
+                        client
+                            .read_json_inner(self.url.clone(), Some(self.form.clone()))
+                            .await
+                            .map(Arc::new)
+                            .map_err(Arc::new)
+                    })
+                    .await;
+                Ok(result.clone())
+            })
+            .await?
+    }
 }
 
 impl Client {
@@ -14,6 +63,24 @@ impl Client {
         pipe: &str,
         params: &[(&str, &str)],
     ) -> Result<QueryResponse<T>, Error> {
+        self.post_form_json(self.pipe_url(pipe)?, params).await
+    }
+
+    /// Prepare a reusable query for callers that can share one page.
+    pub fn shared_query<T>(
+        &self,
+        pipe: &str,
+        params: &[(&str, &str)],
+    ) -> Result<SharedQuery<T>, Error> {
+        Ok(SharedQuery {
+            client: self.clone(),
+            url: self.pipe_url(pipe)?,
+            form: encode_form(params),
+            pending: Mutex::default(),
+        })
+    }
+
+    fn pipe_url(&self, pipe: &str) -> Result<Url, Error> {
         if pipe.is_empty()
             || !pipe
                 .bytes()
@@ -21,8 +88,7 @@ impl Client {
         {
             return Err(Error::InvalidConfig("invalid pipe name"));
         }
-        let url = self.endpoint(&format!("v0/pipes/{pipe}.json"))?;
-        self.post_form_json(url, params).await
+        self.endpoint(&format!("v0/pipes/{pipe}.json"))
     }
 
     /// Read JSON with bounded retries.
@@ -60,9 +126,9 @@ impl Client {
         let endpoint = endpoint_label(&url);
         let started = Instant::now();
         let lane = if self.reserved_pipe.as_deref() == Some(endpoint) {
-            &self.pressure.control
+            &self.shared.control
         } else {
-            &self.pressure.interactive
+            &self.shared.interactive
         };
         let observe = |outcome: &str, attempts: usize| {
             tracing::warn!(
@@ -83,7 +149,7 @@ impl Client {
             }
             Ok(())
         };
-        for (attempt, retry_delay) in RETRY_DELAYS.into_iter().map(Some).chain([None]).enumerate() {
+        for (attempt, retry_delay) in self.attempts(true) {
             self.check_deadline()?;
             let permit = if let Ok(permit) = Arc::clone(lane).try_acquire_owned() {
                 permit
@@ -93,7 +159,7 @@ impl Client {
                 loop {
                     // Subscribe before checking the gate, and keep the same FIFO
                     // position if a notification was for a different endpoint.
-                    let changed = self.pressure.cooldown_changed.notified();
+                    let changed = self.shared.cooldown_changed.notified();
                     check_cooldown(attempt)?;
                     tokio::select! {
                         permit = &mut admission => {
@@ -106,19 +172,22 @@ impl Client {
             check_cooldown(attempt)?;
             let request = match &form {
                 Some(body) => self
-                    .client
+                    .shared
+                    .http
                     .post(url.clone())
                     .header(
                         reqwest::header::CONTENT_TYPE,
                         "application/x-www-form-urlencoded",
                     )
                     .body(body.clone()),
-                None => self.client.get(url.clone()),
+                None => self.shared.http.get(url.clone()),
             };
-            let response = request.bearer_auth(&self.token).send().await;
+            let response = self
+                .send(request, form.as_ref().map_or(0, bytes::Bytes::len), attempt)
+                .await;
             match response {
                 Ok(response) if response.status().is_success() => {
-                    let bytes = match response_bytes(response, MAX_RESPONSE_BYTES).await {
+                    let bytes = match self.response_bytes(response, MAX_RESPONSE_BYTES).await {
                         Ok(bytes) => bytes,
                         Err(error) => {
                             observe("response_error", attempt + 1);
@@ -178,7 +247,7 @@ impl Client {
                         // Apply the endpoint limit as soon as the provider sends
                         // the status. Only the response body can widen its scope.
                         self.open_rate_limit_gate(endpoint, delay);
-                        let error = http_error(response, false).await;
+                        let error = self.http_error(response, false).await;
                         let workspace_cpu = matches!(&error, Error::Http { message, .. }
                             if is_workspace_cpu_limit(message));
                         self.open_rate_limit_gate(
@@ -189,7 +258,7 @@ impl Client {
                             retry_after_seconds: delay.as_secs().max(1),
                         });
                     }
-                    return Err(http_error(response, false).await);
+                    return Err(self.http_error(response, false).await);
                 }
                 Err(error)
                     if (error.is_connect() || error.is_timeout()) && retry_delay.is_some() =>
@@ -209,7 +278,7 @@ impl Client {
     pub(super) fn rate_limit_remaining_seconds(&self, endpoint: &str) -> Option<u64> {
         let now = Instant::now();
         let mut gates = self
-            .pressure
+            .shared
             .cooldowns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -227,7 +296,7 @@ impl Client {
     pub(super) fn open_rate_limit_gate(&self, endpoint: &str, delay: Duration) {
         let until = Instant::now() + delay;
         let mut gates = self
-            .pressure
+            .shared
             .cooldowns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -237,6 +306,6 @@ impl Client {
             .and_modify(|current| *current = (*current).max(until))
             .or_insert(until);
         drop(gates);
-        self.pressure.cooldown_changed.notify_waiters();
+        self.shared.cooldown_changed.notify_waiters();
     }
 }
